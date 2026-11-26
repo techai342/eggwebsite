@@ -2106,25 +2106,10 @@ export function FarmProvider({ children, includeToastContainer = true }) {
       username: user?.username || 'mrsaqib242'
     };
 
-    const instantEggs = dailyYield; // Day-1 instant yield: 1 Hen = 1 Egg immediately
-    const nextVault = Math.floor(Number(eggVault || 0) + instantEggs);
-
-    const instantYieldTrx = {
-      id: `TRX-YIELD-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
-      type: 'PRODUCTION',
-      description: `Day-1 Instant Yield: +${instantEggs} Fresh Egg${instantEggs > 1 ? 's' : ''} (${qty}x Hen units acquired)`,
-      amount: instantEggs,
-      unit: 'Egg',
-      date: nowIso,
-      status: 'Completed',
-      username: user?.username || 'mrsaqib242'
-    };
-
     const updatedAssets = [...activeAssets, newAsset];
-    const updatedTransactions = [instantYieldTrx, newTrx, ...transactions];
+    const updatedTransactions = [newTrx, ...transactions];
 
-    // Award Day-1 first egg immediately & initialize 24-hour countdown timer for next harvest
-    setEggVault(nextVault);
+    // Initialize 24-hour countdown timer for next harvest (strictly 1 egg per active hen per 24 hours)
     if (!lastHarvest) {
       setLastHarvest(nowIso);
     }
@@ -2133,12 +2118,11 @@ export function FarmProvider({ children, includeToastContainer = true }) {
     const patchState = {
       activeAssets: updatedAssets,
       transactions: updatedTransactions,
-      eggVault: nextVault,
       lastHarvest: lastHarvest || nowIso,
       cooldownActive: true
     };
 
-    // Update current buyer's eggVault and activeHens in users list
+    // Update current buyer's activeHens in users list
     let updatedUsersList = [...users];
     const currentUserIdx = updatedUsersList.findIndex(
       (u) =>
@@ -2148,7 +2132,6 @@ export function FarmProvider({ children, includeToastContainer = true }) {
     if (currentUserIdx !== -1) {
       updatedUsersList[currentUserIdx] = {
         ...updatedUsersList[currentUserIdx],
-        eggVault: nextVault,
         activeHens: (Number(updatedUsersList[currentUserIdx].activeHens) || 0) + qty
       };
     }
@@ -2230,43 +2213,14 @@ export function FarmProvider({ children, includeToastContainer = true }) {
         })
         .catch(() => {});
 
-      // Sync buyer's egg_vault and active_hens to Supabase users table
+      // Sync buyer's active_hens to Supabase users table
       supabase
         .from('users')
         .update({
-          egg_vault: nextVault,
           active_hens: ((Number(user?.activeHens) || 0) + qty),
           updated_at: nowIso
         })
         .eq('username', user?.username || 'mrsaqib242')
-        .then(() => {})
-        .catch(() => {});
-
-      // Insert record in harvest_logs for Day-1 yield
-      supabase
-        .from('harvest_logs')
-        .insert({
-          username: user?.username || 'mrsaqib242',
-          active_units: qty,
-          eggs_collected: instantEggs,
-          harvested_at: nowIso,
-          next_harvest_at: new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString()
-        })
-        .then(() => {})
-        .catch(() => {});
-
-      // Insert instant yield transaction to Supabase
-      supabase
-        .from('transactions')
-        .insert({
-          username: user?.username || 'mrsaqib242',
-          type: 'PRODUCTION',
-          amount: instantEggs,
-          unit: 'EGG',
-          description: `Day-1 Instant Yield: +${instantEggs} Fresh Eggs (${qty}x Hen units acquired)`,
-          status: 'Completed',
-          date: nowIso
-        })
         .then(() => {})
         .catch(() => {});
     } catch (_) {}
@@ -2276,11 +2230,11 @@ export function FarmProvider({ children, includeToastContainer = true }) {
       category: 'TRANSACTION',
       userId: user?.id || user?.accountId,
       username: user?.username,
-      details: `Acquired ${qty}x ${ASSET_SPEC.name} Units via ${validGateway.name} (Rs. ${cost} PKR). Day-1 instant yield (+${instantEggs} Eggs) credited & 24h timer started!`,
+      details: `Acquired ${qty}x ${ASSET_SPEC.name} Units via ${validGateway.name} (Rs. ${cost} PKR). 24h production timer started!`,
       status: 'SUCCESS'
     });
 
-    const msg = `Successfully acquired ${qty} VIP Hen${qty > 1 ? 's' : ''}! Day-1 Yield (+${instantEggs} Fresh Egg${instantEggs > 1 ? 's' : ''}) added to vault & 24h timer started!`;
+    const msg = `Successfully acquired ${qty} VIP Hen${qty > 1 ? 's' : ''}! 24-hour production cycle started (+${qty} Egg/day).`;
     showToast('success', msg);
     return {
       success: true,
@@ -2288,7 +2242,7 @@ export function FarmProvider({ children, includeToastContainer = true }) {
       cost,
       dailyYield,
       fullTermEggs,
-      instantEggs,
+      instantEggs: 0,
       message: msg
     };
   }, [user, activeAssets, eggVault, transactions, users, platformSettings, persistState, showToast, logActivity]);
@@ -4160,21 +4114,7 @@ export function FarmProvider({ children, includeToastContainer = true }) {
       patchToPersist.activeAssets = nextAssets;
     }
 
-    // Update target farmer's activeHens and award Day-1 instant egg yield in users list
-    const instantDay1Eggs = dailyYield;
-
-    const instantYieldTrx = {
-      id: `TRX-YIELD-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
-      type: 'PRODUCTION',
-      description: `Day-1 Instant Yield: +${instantDay1Eggs} Fresh Egg${instantDay1Eggs > 1 ? 's' : ''} (${qty}x Hen units acquired)`,
-      amount: instantDay1Eggs,
-      unit: 'Egg',
-      date: nowIso,
-      status: 'Completed'
-    };
-    nextTransactions.unshift(instantYieldTrx);
-
-    let targetUpdatedVault = 0;
+    // Update target farmer's activeHens in users list (strictly 1 egg per active hen per 24h cycle)
     const targetUserIdx = users.findIndex(
       (u) =>
         (targetDep.userId && u.id === targetDep.userId) ||
@@ -4183,22 +4123,18 @@ export function FarmProvider({ children, includeToastContainer = true }) {
 
     if (targetUserIdx !== -1) {
       const targetUser = users[targetUserIdx];
-      targetUpdatedVault = (Number(targetUser.eggVault) || 0) + instantDay1Eggs;
       const updatedUser = {
         ...targetUser,
-        activeHens: (Number(targetUser.activeHens) || 0) + qty,
-        eggVault: targetUpdatedVault
+        activeHens: (Number(targetUser.activeHens) || 0) + qty
       };
       const nextUsers = [...users];
       nextUsers[targetUserIdx] = updatedUser;
 
       if (isCurrentFarmer) {
-        setEggVault(targetUpdatedVault);
         if (!lastHarvest) {
           setLastHarvest(nowIso);
         }
         setCooldownActive(true);
-        patchToPersist.eggVault = targetUpdatedVault;
         patchToPersist.lastHarvest = lastHarvest || nowIso;
         patchToPersist.cooldownActive = true;
       }
@@ -4305,33 +4241,16 @@ export function FarmProvider({ children, includeToastContainer = true }) {
         .eq('type', 'BUY')
         .eq('status', 'Pending');
 
-      // Sync target farmer's egg_vault and active_hens to Supabase
-      if (targetUpdatedVault > 0) {
+      // Sync target farmer's active_hens to Supabase
+      if (targetUserIdx !== -1) {
+        const targetUser = users[targetUserIdx];
         await supabase
           .from('users')
           .update({
-            egg_vault: targetUpdatedVault,
+            active_hens: ((Number(targetUser.activeHens) || 0) + qty),
             updated_at: nowIso
           })
           .eq('username', targetDep.username);
-
-        await supabase.from('harvest_logs').insert({
-          username: targetDep.username,
-          active_units: qty,
-          eggs_collected: instantDay1Eggs,
-          harvested_at: nowIso,
-          next_harvest_at: new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString()
-        });
-
-        await supabase.from('transactions').insert({
-          username: targetDep.username,
-          type: 'PRODUCTION',
-          amount: instantDay1Eggs,
-          unit: 'EGG',
-          description: `Day-1 Instant Yield: +${instantDay1Eggs} Fresh Eggs (${qty}x Hen units acquired)`,
-          status: 'Completed',
-          date: nowIso
-        });
       }
     } catch (e) {
       console.info('Supabase deposit approve sync note:', e?.message || e);

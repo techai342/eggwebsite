@@ -741,7 +741,7 @@ export default function DashboardPage() {
                 <span className="text-[11px] font-black text-[#c9f36a] uppercase">Egg</span>
               </div>
               <span className="text-[8px] font-semibold text-white/60 block mt-0.5">
-                Instant Sellable Poultry Eggs • Est: Rs. {(Number(eggVault || 0) * 30).toLocaleString()} PKR
+                Instant Sellable Poultry Eggs (Vault) • Rate: strictly +1 Egg/day per Hen • Est: Rs. {(Number(eggVault || 0) * 30).toLocaleString()} PKR
               </span>
             </div>
 
@@ -1914,7 +1914,7 @@ export default function DashboardPage() {
             <div className="absolute -top-3 bg-gradient-to-r from-[#153d2b] to-[#1e523a] text-[#c9f36a] border border-[#c9f36a]/50 font-black text-sm px-4 py-1.5 rounded-full shadow-lg flex items-center gap-1.5 z-20">
               <span>+{harvestYieldAmount}</span>
               <img src={logoImg} className="w-4 h-4 object-contain" alt="Egg" />
-              <span>Eggs</span>
+              <span>Egg{harvestYieldAmount > 1 ? 's' : ''} Collected</span>
             </div>
           </div>
 
@@ -1923,7 +1923,7 @@ export default function DashboardPage() {
               Harvest Successful!
             </h3>
             <p className="text-xs text-white/80 font-medium">
-              +{harvestYieldAmount} fresh organic eggs added to your Egg Vault. Total Vault: {Math.floor(Number(eggVault || 0))} Eggs.
+              +{harvestYieldAmount} fresh organic egg{harvestYieldAmount > 1 ? 's' : ''} collected for today (Strictly 1 Egg per active hen daily). Total Vault: {Math.floor(Number(eggVault || 0))} Eggs.
             </p>
           </div>
 

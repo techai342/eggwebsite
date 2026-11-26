@@ -645,7 +645,7 @@ export default function MyFarmPage() {
                         ></div>
                       </div>
                       <div className="flex items-center justify-between text-[7.5px] text-slate-400 mt-1">
-                        <span>Harvested: <strong className="text-emerald-700">{eggsHarvested}</strong> / {totalEggsMax} Eggs</span>
+                        <span>Total Term Harvested: <strong className="text-emerald-700">{eggsHarvested}</strong> / {totalEggsMax} Eggs</span>
                         <span>Term Ends: {expiryDate.toLocaleDateString()}</span>
                       </div>
                     </div>
@@ -660,7 +660,7 @@ export default function MyFarmPage() {
                             className="w-full py-2.5 px-3 rounded-xl bg-gradient-to-r from-[#c9f36a] via-emerald-400 to-[#c9f36a] text-[#0d2c20] font-manrope font-black text-xs uppercase tracking-wider shadow-md hover:brightness-105 active:scale-98 transition-all flex items-center justify-center gap-2 cursor-pointer animate-pulse border border-emerald-300"
                           >
                             <i className="fa-solid fa-basket-shopping text-sm text-emerald-950"></i>
-                            <span>👉 CLICK TO HARVEST {units} READY EGG{units > 1 ? 'S' : ''} NOW!</span>
+                            <span>👉 CLICK TO HARVEST {units} READY EGG{units > 1 ? 'S' : ''} NOW (Daily Rate: +{units})!</span>
                           </button>
                         ) : (
                           <div className="bg-[#0b2819] rounded-xl p-2.5 text-white flex items-center justify-between shadow-inner border border-emerald-500/30">
@@ -843,10 +843,10 @@ export default function MyFarmPage() {
                 Harvest Successful!
               </h3>
               <p className="text-xs text-slate-600 mt-1">
-                You collected <strong className="text-emerald-700 font-black">+{collectedCount} Fresh Eggs</strong> into your vault.
+                You collected <strong className="text-emerald-700 font-black">+{collectedCount} Fresh Egg{collectedCount > 1 ? 's' : ''}</strong> for today (Strictly 1 Egg per active hen daily).
               </p>
               <div className="mt-3 p-3 rounded-2xl bg-[#f0f7ee] border border-[#d2e4cf] text-xs font-manrope font-bold text-[#153d2b]">
-                New Vault Balance: {Math.floor(Number(eggVault || 0)).toLocaleString()} Eggs
+                Total Unsold Vault Balance: {Math.floor(Number(eggVault || 0)).toLocaleString()} Eggs
               </div>
               <button
                 type="button"
