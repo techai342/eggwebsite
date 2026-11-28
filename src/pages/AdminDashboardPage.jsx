@@ -822,6 +822,41 @@ export default function AdminDashboardPage() {
   const [isUpdatingAdminPass, setIsUpdatingAdminPass] = useState(false);
   const [adminPassFeedback, setAdminPassFeedback] = useState(null);
 
+  // Fast Egg Vault Live Controller States (No SQL Queries Needed)
+  const [fastEggUserId, setFastEggUserId] = useState('');
+  const [fastEggCount, setFastEggCount] = useState(20);
+  const [isFastEggSaving, setIsFastEggSaving] = useState(false);
+
+  // Auto initialize fastEggUserId with mrsaqib242 or first available farmer
+  useEffect(() => {
+    if (!fastEggUserId && users.length > 0) {
+      const match = users.find((u) => u.username?.toLowerCase() === 'mrsaqib242') || users[0];
+      if (match) {
+        setFastEggUserId(match.id);
+        setFastEggCount(Number(match.eggVault || 0));
+      }
+    }
+  }, [users, fastEggUserId]);
+
+  const handleFastEggSave = async () => {
+    const target = users.find((u) => u.id === fastEggUserId || u.username === fastEggUserId);
+    if (!target) {
+      showToast?.('error', 'Please select a farmer.');
+      return;
+    }
+    setIsFastEggSaving(true);
+    try {
+      const parsed = Math.max(0, Number(fastEggCount) || 0);
+      await updateUserBalances(target.id, { eggVault: parsed });
+      syncWithSupabase?.();
+      showToast?.('success', `✅ Updated @${target.username} Egg Vault to ${parsed} Eggs in Database!`);
+    } catch (e) {
+      showToast?.('error', 'Error updating eggs: ' + (e?.message || e));
+    } finally {
+      setIsFastEggSaving(false);
+    }
+  };
+
   const handleAdminPasswordChange = async (e) => {
     if (e && e.preventDefault) e.preventDefault();
     setAdminPassFeedback(null);
@@ -1815,6 +1850,131 @@ export default function AdminDashboardPage() {
            ========================================================================= */}
         {activeTab === 'USERS' && (
           <div className="space-y-4">
+            {/* Live Egg Vault Fast Controller (No SQL Queries Needed) */}
+            <div className="rounded-2xl p-4 sm:p-5 bg-gradient-to-r from-[#181305] via-[#241a06] to-[#120f04] border-2 border-amber-400/60 shadow-[0_10px_35px_rgba(0,0,0,0.6)]">
+              <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+                <div className="flex items-center gap-3.5">
+                  <div className="w-12 h-12 rounded-2xl bg-gradient-to-br from-amber-400 to-yellow-500 text-slate-950 flex items-center justify-center text-xl shadow-lg font-black shrink-0">
+                    <i className="fa-solid fa-egg animate-pulse"></i>
+                  </div>
+                  <div>
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <h4 className="font-manrope font-black text-sm sm:text-base text-white uppercase tracking-tight">
+                        Live Egg Vault Controller
+                      </h4>
+                      <span className="text-[9.5px] font-black uppercase px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-500/40">
+                        <i className="fa-solid fa-bolt mr-1 text-emerald-400"></i>Direct Supabase Sync
+                      </span>
+                    </div>
+                    <p className="text-xs text-amber-200/90 mt-0.5">
+                      Bina koi SQL query likhe kisi bhi farmer k eggs yahin se instant <strong>20, 50 ya custom</strong> set karein.
+                    </p>
+                  </div>
+                </div>
+
+                {/* Interactive Controls Bar */}
+                <div className="flex flex-wrap items-center gap-2 sm:gap-2.5 bg-black/60 border border-amber-400/30 rounded-xl p-2 sm:p-2.5">
+                  {/* Select Farmer */}
+                  <div className="flex items-center gap-1.5">
+                    <span className="text-[10px] font-extrabold uppercase text-amber-300/80">User:</span>
+                    <select
+                      value={fastEggUserId}
+                      onChange={(e) => {
+                        const newId = e.target.value;
+                        setFastEggUserId(newId);
+                        const match = users.find((u) => u.id === newId || u.username === newId);
+                        if (match) setFastEggCount(Number(match.eggVault || 0));
+                      }}
+                      className="bg-black/90 border border-amber-400/50 rounded-lg px-2 py-1.5 text-xs text-amber-300 font-bold focus:outline-none focus:border-amber-400 max-w-[140px] sm:max-w-[190px] truncate"
+                    >
+                      {users.map((u) => (
+                        <option key={u.id || u.username} value={u.id} className="bg-slate-900 text-white">
+                          @{u.username} ({Number(u.eggVault || 0)} Eggs)
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  {/* Egg Count Input */}
+                  <div className="flex items-center gap-1.5">
+                    <span className="text-[10px] font-extrabold uppercase text-amber-300/80">Eggs:</span>
+                    <input
+                      type="number"
+                      min="0"
+                      step="1"
+                      value={fastEggCount}
+                      onChange={(e) => setFastEggCount(e.target.value)}
+                      className="w-20 bg-black/90 border-2 border-amber-400/70 rounded-lg py-1 px-2 text-amber-300 font-mono font-black text-sm text-center focus:outline-none focus:border-amber-300"
+                      placeholder="Eggs"
+                    />
+                  </div>
+
+                  {/* 1-Tap Quick Presets */}
+                  <div className="flex items-center gap-1 flex-wrap">
+                    <button
+                      type="button"
+                      onClick={() => setFastEggCount(20)}
+                      className={`px-2.5 py-1 rounded-lg text-[11px] font-black uppercase transition-all cursor-pointer ${
+                        Number(fastEggCount) === 20
+                          ? 'bg-amber-400 text-slate-950 font-black shadow-sm'
+                          : 'bg-black/60 text-amber-300 border border-amber-400/40 hover:bg-amber-400/20'
+                      }`}
+                      title="Set to 20 Eggs"
+                    >
+                      20 Eggs
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setFastEggCount(50)}
+                      className={`px-2.5 py-1 rounded-lg text-[11px] font-black uppercase transition-all cursor-pointer ${
+                        Number(fastEggCount) === 50
+                          ? 'bg-amber-400 text-slate-950 font-black shadow-sm'
+                          : 'bg-black/60 text-amber-300 border border-amber-400/40 hover:bg-amber-400/20'
+                      }`}
+                      title="Set to 50 Eggs"
+                    >
+                      50 Eggs
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setFastEggCount((prev) => Math.max(0, (Number(prev) || 0) + 10))}
+                      className="px-2 py-1 rounded-lg text-[11px] font-bold bg-black/60 text-emerald-300 border border-emerald-500/30 hover:bg-emerald-500/20"
+                      title="Add 10 Eggs"
+                    >
+                      +10
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setFastEggCount((prev) => Math.max(0, (Number(prev) || 0) - 10))}
+                      className="px-2 py-1 rounded-lg text-[11px] font-bold bg-black/60 text-rose-300 border border-rose-500/30 hover:bg-rose-500/20"
+                      title="Subtract 10 Eggs"
+                    >
+                      -10
+                    </button>
+                  </div>
+
+                  {/* Save Button */}
+                  <button
+                    type="button"
+                    disabled={isFastEggSaving}
+                    onClick={handleFastEggSave}
+                    className="px-4 py-1.5 rounded-lg bg-gradient-to-r from-emerald-500 to-green-600 hover:from-emerald-400 hover:to-green-500 text-slate-950 font-black text-xs uppercase tracking-wider transition-all shadow-md active:scale-95 flex items-center gap-1.5 disabled:opacity-50 cursor-pointer"
+                  >
+                    {isFastEggSaving ? (
+                      <>
+                        <i className="fa-solid fa-spinner fa-spin"></i>
+                        <span>Saving...</span>
+                      </>
+                    ) : (
+                      <>
+                        <i className="fa-solid fa-floppy-disk"></i>
+                        <span>Save to DB</span>
+                      </>
+                    )}
+                  </button>
+                </div>
+              </div>
+            </div>
             {/* Search and Status Filter Bar */}
             <div className="rounded-2xl p-4 bg-black/40 border border-emerald-500/30 flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3 shadow-md">
               <div className="relative flex-1">
@@ -1972,12 +2132,42 @@ export default function AdminDashboardPage() {
                         </div>
 
                         {/* Admin Action Buttons */}
-                        <div className="flex items-center gap-2 self-end md:self-center flex-wrap">
+                        <div className="flex items-center gap-1.5 sm:gap-2 self-end md:self-center flex-wrap">
+                          {/* Quick 1-Tap 20 Eggs Preset */}
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              await updateUserBalances(u.id, { eggVault: 20 });
+                              syncWithSupabase?.();
+                              showToast?.('success', `✅ Set @${u.username} to 20 Eggs in Database!`);
+                            }}
+                            className="px-2 py-1.5 rounded-lg bg-black/60 border border-amber-400/50 hover:bg-amber-400 hover:text-slate-950 text-amber-300 font-black text-[11px] transition-all flex items-center gap-1 shadow-sm active:scale-95 cursor-pointer"
+                            title="Instant Set to 20 Eggs in Supabase"
+                          >
+                            <i className="fa-solid fa-bolt text-[10px] text-amber-400"></i>
+                            <span>20 Eggs</span>
+                          </button>
+
+                          {/* Quick 1-Tap 50 Eggs Preset */}
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              await updateUserBalances(u.id, { eggVault: 50 });
+                              syncWithSupabase?.();
+                              showToast?.('success', `✅ Set @${u.username} to 50 Eggs in Database!`);
+                            }}
+                            className="px-2 py-1.5 rounded-lg bg-black/60 border border-amber-400/50 hover:bg-amber-400 hover:text-slate-950 text-amber-300 font-black text-[11px] transition-all flex items-center gap-1 shadow-sm active:scale-95 cursor-pointer"
+                            title="Instant Set to 50 Eggs in Supabase"
+                          >
+                            <i className="fa-solid fa-bolt text-[10px] text-amber-400"></i>
+                            <span>50 Eggs</span>
+                          </button>
+
                           <button
                             type="button"
                             onClick={() => setBalanceModalUser(u)}
                             className="px-2.5 py-1.5 rounded-lg bg-amber-400/20 border border-amber-400/50 hover:bg-amber-400 hover:text-[#082013] text-amber-300 font-bold text-xs transition-all flex items-center gap-1.5 shadow-sm active:scale-95"
-                            title="Adjust Balances"
+                            title="Adjust Balances (PKR, Eggs, Hens)"
                           >
                             <i className="fa-solid fa-pen-to-square text-[11px]"></i>
                             <span>Adjust</span>

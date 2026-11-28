@@ -514,7 +514,7 @@ export function FarmProvider({ children, includeToastContainer = true }) {
           const { data: currentDbUser } = await supabase
             .from('users')
             .select('*')
-            .eq('username', user.username)
+            .ilike('username', user.username)
             .maybeSingle();
 
           if (currentDbUser && isMounted) {
@@ -532,7 +532,7 @@ export function FarmProvider({ children, includeToastContainer = true }) {
           const { data: dbAssets } = await supabase
             .from('farm_assets')
             .select('*')
-            .eq('username', user.username);
+            .ilike('username', user.username);
 
           if (Array.isArray(dbAssets) && isMounted) {
             const formattedAssets = dbAssets.map((a) => ({
@@ -3312,11 +3312,15 @@ export function FarmProvider({ children, includeToastContainer = true }) {
       if (newBal !== undefined) updatePayload.balance_pkr = updatedTarget.balance;
       if (newVault !== undefined) updatePayload.egg_vault = updatedTarget.eggVault;
 
-      if (target.username) {
-        const { error: sbErr } = await supabase
-          .from('users')
-          .update(updatePayload)
-          .eq('username', target.username);
+      if (target.username || target.id) {
+        const targetDbId = Number(target.id);
+        let updateQuery = supabase.from('users').update(updatePayload);
+        if (!isNaN(targetDbId) && targetDbId > 0) {
+          updateQuery = updateQuery.eq('id', targetDbId);
+        } else if (target.username) {
+          updateQuery = updateQuery.ilike('username', target.username);
+        }
+        const { error: sbErr } = await updateQuery;
 
         if (sbErr) {
           console.warn('Supabase updateUserBalances sync notice:', sbErr.message);
