@@ -268,15 +268,29 @@ function UserBalanceModal({ targetUser, onClose, onSave }) {
   const [auditNote, setAuditNote] = useState('');
   const [isSaving, setIsSaving] = useState(false);
 
-  const handleSubmit = (e) => {
+  const currentEggs = Number(targetUser?.eggVault ?? 0);
+  const parsedEggVault = Math.max(0, Number(eggVault) || 0);
+  const eggDiff = parsedEggVault - currentEggs;
+
+  const handleEggPreset = (val) => {
+    setEggVault(Math.max(0, Number(val)));
+  };
+
+  const handleEggIncrement = (delta) => {
+    setEggVault((prev) => Math.max(0, (Number(prev) || 0) + delta));
+  };
+
+  const handleSubmit = async (e) => {
     e.preventDefault();
     setIsSaving(true);
-    onSave(targetUser.id, {
-      balance: Math.max(0, Number(balance)),
-      eggVault: Math.max(0, Number(eggVault)),
-      hens: Math.max(0, Number(hens)),
-      auditNote
-    });
+    try {
+      await onSave(targetUser.id, {
+        balance: Math.max(0, Number(balance)),
+        eggVault: Math.max(0, Number(eggVault)),
+        hens: Math.max(0, Number(hens)),
+        auditNote
+      });
+    } catch (_) {}
     setIsSaving(false);
     onClose();
   };
@@ -330,24 +344,102 @@ function UserBalanceModal({ targetUser, onClose, onSave }) {
             </div>
           </div>
 
-          {/* Egg Vault Balance Input */}
-          <div>
-            <label className="block text-[11px] font-bold text-slate-300 uppercase tracking-wider mb-1">
-              Egg Vault Inventory
-            </label>
+          {/* Egg Vault Balance Control with 1-Tap Presets */}
+          <div className="bg-amber-400/10 border border-amber-400/40 rounded-2xl p-3.5 space-y-2.5">
+            <div className="flex items-center justify-between">
+              <label className="block text-[11px] font-black text-amber-300 uppercase tracking-wider">
+                <i className="fa-solid fa-egg mr-1.5 text-amber-400"></i>
+                Egg Vault Inventory Control
+              </label>
+              <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-black/40 text-amber-300 border border-amber-400/30">
+                Current: <strong className="text-white">{currentEggs} Eggs</strong>
+              </span>
+            </div>
+
             <div className="relative">
-              <span className="absolute left-3 top-1/2 -translate-y-1/2 text-xs text-amber-300">
+              <span className="absolute left-3 top-1/2 -translate-y-1/2 text-sm text-amber-400">
                 <i className="fa-solid fa-egg"></i>
               </span>
               <input
                 type="number"
                 min="0"
-                step="any"
+                step="1"
                 value={eggVault}
                 onChange={(e) => setEggVault(e.target.value)}
                 required
-                className="w-full bg-black/40 border border-amber-500/40 rounded-xl py-2 pl-10 pr-3 text-white font-mono text-sm focus:outline-none focus:border-amber-400"
+                className="w-full bg-black/60 border-2 border-amber-400/60 rounded-xl py-2 pl-10 pr-16 text-amber-300 font-mono text-base font-black focus:outline-none focus:border-amber-300 shadow-inner"
+                placeholder="Enter exact egg count e.g. 20 or 50"
               />
+              <span className="absolute right-3 top-1/2 -translate-y-1/2 text-xs font-bold text-slate-400 uppercase">
+                Eggs
+              </span>
+            </div>
+
+            {/* Quick Presets for Admin: Set to 20, 50, +10, -10, etc */}
+            <div>
+              <span className="text-[9.5px] font-extrabold text-amber-200/70 uppercase tracking-wider block mb-1">
+                1-Tap Quick Presets:
+              </span>
+              <div className="flex items-center gap-1.5 flex-wrap">
+                <button
+                  type="button"
+                  onClick={() => handleEggPreset(20)}
+                  className={`px-2 py-1 rounded-lg text-[10px] font-black uppercase transition-all cursor-pointer ${
+                    Number(eggVault) === 20
+                      ? 'bg-amber-400 text-slate-950 shadow-sm'
+                      : 'bg-black/50 text-amber-300 border border-amber-400/30 hover:bg-amber-400/20'
+                  }`}
+                >
+                  Set: 20 Eggs
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleEggPreset(50)}
+                  className={`px-2 py-1 rounded-lg text-[10px] font-black uppercase transition-all cursor-pointer ${
+                    Number(eggVault) === 50
+                      ? 'bg-amber-400 text-slate-950 shadow-sm'
+                      : 'bg-black/50 text-amber-300 border border-amber-400/30 hover:bg-amber-400/20'
+                  }`}
+                >
+                  Set: 50 Eggs
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleEggIncrement(-10)}
+                  className="px-2 py-1 rounded-lg text-[10px] font-bold bg-black/50 text-rose-300 border border-rose-500/30 hover:bg-rose-500/20 transition-all cursor-pointer"
+                >
+                  -10
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleEggIncrement(10)}
+                  className="px-2 py-1 rounded-lg text-[10px] font-bold bg-black/50 text-emerald-300 border border-emerald-500/30 hover:bg-emerald-500/20 transition-all cursor-pointer"
+                >
+                  +10
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleEggIncrement(20)}
+                  className="px-2 py-1 rounded-lg text-[10px] font-bold bg-black/50 text-emerald-300 border border-emerald-500/30 hover:bg-emerald-500/20 transition-all cursor-pointer"
+                >
+                  +20
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleEggPreset(0)}
+                  className="px-2 py-1 rounded-lg text-[10px] font-bold bg-black/50 text-slate-400 border border-slate-700 hover:bg-slate-800 transition-all cursor-pointer ml-auto"
+                >
+                  Reset: 0
+                </button>
+              </div>
+            </div>
+
+            {/* Live Delta preview */}
+            <div className="flex items-center justify-between text-[10px] pt-1 border-t border-amber-400/20 text-slate-300">
+              <span>Adjustment Preview:</span>
+              <span className={`font-mono font-bold ${eggDiff > 0 ? 'text-emerald-400' : eggDiff < 0 ? 'text-rose-400' : 'text-slate-400'}`}>
+                {eggDiff > 0 ? `+${eggDiff} Eggs` : eggDiff < 0 ? `${eggDiff} Eggs` : 'No Change'} ({currentEggs} ➔ {parsedEggVault})
+              </span>
             </div>
           </div>
 
@@ -1858,8 +1950,14 @@ export default function AdminDashboardPage() {
                             </span>
                           </div>
                           <div className="h-6 w-px bg-slate-800"></div>
-                          <div className="text-center px-1.5">
-                            <span className="text-[9.5px] uppercase font-bold text-slate-400 block">Egg Vault</span>
+                          <div
+                            onClick={() => setBalanceModalUser(u)}
+                            className="text-center px-1.5 cursor-pointer hover:bg-amber-400/10 rounded-lg py-0.5 px-1.5 transition-all border border-transparent hover:border-amber-400/30"
+                            title="Click to adjust Egg Vault"
+                          >
+                            <span className="text-[9.5px] uppercase font-bold text-slate-400 group-hover:text-amber-300 flex items-center justify-center gap-1">
+                              Egg Vault <i className="fa-solid fa-pen text-[7px] text-amber-400"></i>
+                            </span>
                             <span className="font-mono font-bold text-amber-300">
                               {Number(u.eggVault || 0)} <span className="text-[10px] font-normal">Eggs</span>
                             </span>
@@ -4326,7 +4424,11 @@ export default function AdminDashboardPage() {
         <UserBalanceModal
           targetUser={balanceModalUser}
           onClose={() => setBalanceModalUser(null)}
-          onSave={(userId, newBalances) => updateUserBalances(userId, newBalances)}
+          onSave={async (userId, newBalances) => {
+            const res = await updateUserBalances(userId, newBalances);
+            syncWithSupabase?.();
+            return res;
+          }}
         />
       )}
 

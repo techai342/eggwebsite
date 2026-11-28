@@ -2213,11 +2213,10 @@ export function FarmProvider({ children, includeToastContainer = true }) {
         })
         .catch(() => {});
 
-      // Sync buyer's active_hens to Supabase users table
+      // Sync buyer's updated_at to Supabase users table
       supabase
         .from('users')
         .update({
-          active_hens: ((Number(user?.activeHens) || 0) + qty),
           updated_at: nowIso
         })
         .eq('username', user?.username || 'mrsaqib242')
@@ -3243,8 +3242,8 @@ export function FarmProvider({ children, includeToastContainer = true }) {
     return { success: true, user: updatedTarget, message: msg };
   }, [users, user, persistState, showToast, logActivity]);
 
-  // Admin Action: Update User Balances
-  const updateUserBalances = useCallback((userId, { balance: newBal, eggVault: newVault, hens: newHens }) => {
+  // Admin Action: Update User Balances (with direct Supabase live database sync)
+  const updateUserBalances = useCallback(async (userId, { balance: newBal, eggVault: newVault, hens: newHens }) => {
     const targetIndex = users.findIndex(
       (u) => u.id === userId || String(u.username || '').toLowerCase() === String(userId || '').toLowerCase()
     );
@@ -3305,6 +3304,30 @@ export function FarmProvider({ children, includeToastContainer = true }) {
 
     persistState(patchToPersist);
 
+    // Live sync to Supabase database users table
+    try {
+      const updatePayload = {
+        updated_at: new Date().toISOString()
+      };
+      if (newBal !== undefined) updatePayload.balance_pkr = updatedTarget.balance;
+      if (newVault !== undefined) updatePayload.egg_vault = updatedTarget.eggVault;
+
+      if (target.username) {
+        const { error: sbErr } = await supabase
+          .from('users')
+          .update(updatePayload)
+          .eq('username', target.username);
+
+        if (sbErr) {
+          console.warn('Supabase updateUserBalances sync notice:', sbErr.message);
+        } else {
+          console.info(`Supabase live update successful for @${target.username}: egg_vault=${updatedTarget.eggVault}`);
+        }
+      }
+    } catch (e) {
+      console.warn('Supabase updateUserBalances exception:', e?.message || e);
+    }
+
     logActivity({
       action: 'UPDATE_BALANCE',
       category: 'ADMIN',
@@ -3314,7 +3337,7 @@ export function FarmProvider({ children, includeToastContainer = true }) {
       status: 'SUCCESS'
     });
 
-    const msg = 'User balances updated successfully.';
+    const msg = `User @${target.username} balances updated successfully! (Egg Vault: ${updatedTarget.eggVault} Eggs)`;
     showToast('success', msg);
     return { success: true, user: updatedTarget, message: msg };
   }, [users, user, activeAssets, persistState, showToast, logActivity]);
@@ -4241,13 +4264,11 @@ export function FarmProvider({ children, includeToastContainer = true }) {
         .eq('type', 'BUY')
         .eq('status', 'Pending');
 
-      // Sync target farmer's active_hens to Supabase
+      // Sync target farmer's updated_at to Supabase
       if (targetUserIdx !== -1) {
-        const targetUser = users[targetUserIdx];
         await supabase
           .from('users')
           .update({
-            active_hens: ((Number(targetUser.activeHens) || 0) + qty),
             updated_at: nowIso
           })
           .eq('username', targetDep.username);
