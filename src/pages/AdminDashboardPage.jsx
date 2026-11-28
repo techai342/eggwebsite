@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useCallback } from 'react';
+import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import { useFarm, COMMISSION_RATES, ASSET_SPEC, VERIFIED_MERCHANTS, DEFAULT_PLATFORM_SETTINGS } from '../context/FarmContext';
 import { uploadToImageKit } from '../services/imagekit';
 import { supabase } from '../lib/supabaseClient';
@@ -829,8 +829,8 @@ export default function AdminDashboardPage() {
 
   // Auto initialize fastEggUserId with mrsaqib242 or first available farmer
   useEffect(() => {
-    if (!fastEggUserId && users.length > 0) {
-      const match = users.find((u) => u.username?.toLowerCase() === 'mrsaqib242') || users[0];
+    if (!fastEggUserId && Array.isArray(users) && users.length > 0) {
+      const match = users.find((u) => u?.username?.toLowerCase() === 'mrsaqib242') || users[0];
       if (match) {
         setFastEggUserId(match.id);
         setFastEggCount(Number(match.eggVault || 0));
@@ -1887,7 +1887,7 @@ export default function AdminDashboardPage() {
                       }}
                       className="bg-black/90 border border-amber-400/50 rounded-lg px-2 py-1.5 text-xs text-amber-300 font-bold focus:outline-none focus:border-amber-400 max-w-[140px] sm:max-w-[190px] truncate"
                     >
-                      {users.map((u) => (
+                      {(users || []).map((u) => (
                         <option key={u.id || u.username} value={u.id} className="bg-slate-900 text-white">
                           @{u.username} ({Number(u.eggVault || 0)} Eggs)
                         </option>
