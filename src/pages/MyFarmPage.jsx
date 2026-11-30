@@ -81,14 +81,16 @@ export default function MyFarmPage() {
       setCurrentWallClockMs(Date.now());
     };
 
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        handleResume();
+      }
+    };
+
     if (typeof window !== 'undefined') {
       window.addEventListener('focus', handleResume);
       window.addEventListener('pageshow', handleResume);
-      document.addEventListener('visibilitychange', () => {
-        if (document.visibilityState === 'visible') {
-          handleResume();
-        }
-      });
+      document.addEventListener('visibilitychange', handleVisibility);
     }
 
     return () => {
@@ -96,7 +98,7 @@ export default function MyFarmPage() {
       if (typeof window !== 'undefined') {
         window.removeEventListener('focus', handleResume);
         window.removeEventListener('pageshow', handleResume);
-        document.removeEventListener('visibilitychange', handleResume);
+        document.removeEventListener('visibilitychange', handleVisibility);
       }
     };
   }, []);
@@ -165,7 +167,7 @@ export default function MyFarmPage() {
   const isCooldownEffective = Boolean(!readyFlockStats?.hasReadyEggs && remainingTimeStr !== '00:00:00');
 
   // Harvest handler (Supports whole-flock or individual batch collection)
-  const handleHarvest = (targetAssetId = null) => {
+  const handleHarvest = async (targetAssetId = null) => {
     if (totalHens <= 0) {
       showToast('warning', 'No active hens in your coop. Adopt hens first to harvest daily eggs!');
       return;
@@ -178,11 +180,11 @@ export default function MyFarmPage() {
       }
       return;
     }
-    const res = harvestEggs(new Date(), targetAssetId);
-    if (res.success) {
+    const res = await harvestEggs(new Date(), targetAssetId);
+    if (res?.success) {
       setCollectedCount(res.eggsCollected || dailyEggsCapacity);
       setIsCelebrationOpen(true);
-    } else {
+    } else if (res?.message) {
       showToast('error', res.message || 'Harvest failed or cooldown active.');
     }
   };

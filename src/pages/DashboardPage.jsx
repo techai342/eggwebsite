@@ -102,14 +102,16 @@ export default function DashboardPage() {
       updateClock();
     };
 
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        handleResume();
+      }
+    };
+
     if (typeof window !== 'undefined') {
       window.addEventListener('focus', handleResume);
       window.addEventListener('pageshow', handleResume);
-      document.addEventListener('visibilitychange', () => {
-        if (document.visibilityState === 'visible') {
-          handleResume();
-        }
-      });
+      document.addEventListener('visibilitychange', handleVisibility);
     }
 
     return () => {
@@ -117,7 +119,7 @@ export default function DashboardPage() {
       if (typeof window !== 'undefined') {
         window.removeEventListener('focus', handleResume);
         window.removeEventListener('pageshow', handleResume);
-        document.removeEventListener('visibilitychange', handleResume);
+        document.removeEventListener('visibilitychange', handleVisibility);
       }
     };
   }, [readyFlockStats, lastHarvest, cooldownActive]);
@@ -137,7 +139,7 @@ export default function DashboardPage() {
   }, [VERIFIED_MERCHANTS]);
 
   // Harvest Action Controller (Checks ready flock batches)
-  const handleHarvestClick = () => {
+  const handleHarvestClick = async () => {
     if (!readyFlockStats?.hasReadyEggs && cooldownActive && remainingTimeStr !== '00:00:00') {
       setIsCooldownModalOpen(true);
       return;
@@ -148,8 +150,8 @@ export default function DashboardPage() {
       return;
     }
 
-    const res = harvestEggs();
-    if (res.success) {
+    const res = await harvestEggs();
+    if (res?.success) {
       setHarvestYieldAmount(res.eggsCollected || totalActiveUnits);
       setIsHarvestCelebrationOpen(true);
     } else {

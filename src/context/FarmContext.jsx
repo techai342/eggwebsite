@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useState, useEffect, useMemo, useCallback } from 'react';
+import React, { createContext, useContext, useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import ToastContainer from '../components/ToastContainer';
 import { supabase } from '../lib/supabaseClient';
 
@@ -294,9 +294,9 @@ function loadInitialState() {
         let cleanTransactions = Array.isArray(parsed.transactions) ? parsed.transactions : [];
         let cleanWithdrawals = Array.isArray(parsed.withdrawals) ? parsed.withdrawals : [];
 
-        // Purge dummy seeds if detected from old sessions
-        if (cleanEggVault === 18) cleanEggVault = 0;
-        if (cleanBalance === 1500) cleanBalance = 0;
+        // Purge dummy seeds if detected from old unauthenticated sessions
+        if (!loadedUser.isLoggedIn && cleanEggVault === 18) cleanEggVault = 0;
+        if (!loadedUser.isLoggedIn && cleanBalance === 1500) cleanBalance = 0;
         cleanAssets = cleanAssets.filter((a) => a.id !== 'asset-1');
         cleanTransactions = cleanTransactions.filter((t) => !String(t.id || '').startsWith('TRX-INIT-') && !String(t.id || '').startsWith('LOG-INIT-'));
         cleanWithdrawals = cleanWithdrawals.filter((w) => !String(w.id || '').startsWith('WD-INIT-') && !String(w.id || '').startsWith('WD-DUMMY-'));
@@ -406,6 +406,11 @@ export function FarmProvider({ children, includeToastContainer = true }) {
   const [cooldownActive, setCooldownActive] = useState(initial.cooldownActive);
   const [isAutoHarvestEnabled, setIsAutoHarvestEnabled] = useState(initial.isAutoHarvestEnabled !== undefined ? initial.isAutoHarvestEnabled : true);
   const [toasts, setToasts] = useState([]);
+  const [isCloudReady, setIsCloudReady] = useState(false);
+
+  // Concurrency locks & cloud hydration tracker (prevents duplicate/fluctuating harvests across reloads & tabs)
+  const harvestLockRef = useRef(false);
+  const cloudSyncedUserRef = useRef(null);
 
   // Persist combined snapshot to both localStorage keys
   const persistState = useCallback((patch = {}) => {
@@ -444,20 +449,42 @@ export function FarmProvider({ children, includeToastContainer = true }) {
     }
   }, [user, credentials, balance, eggVault, activeAssets, transactions, withdrawals, teamMembers, users, platformSettings, activityLogs, supportMessages, depositRequests, lastHarvest, cooldownActive, isAutoHarvestEnabled]);
 
-  // Initial sync check on mount
+  // Initial sync check on mount + cross-tab state propagation listener
   useEffect(() => {
-    if (typeof window !== 'undefined' && window.localStorage) {
-      const existing = window.localStorage.getItem(STORAGE_KEY_PRIMARY) || window.localStorage.getItem(STORAGE_KEY_SECONDARY);
-      if (!existing) {
-        persistState();
-      }
+    if (typeof window === 'undefined' || !window.localStorage) return;
+    const existing = window.localStorage.getItem(STORAGE_KEY_PRIMARY) || window.localStorage.getItem(STORAGE_KEY_SECONDARY);
+    if (!existing) {
+      persistState();
     }
-  }, [persistState]);
+
+    const handleStorageSync = (e) => {
+      if (e.key !== STORAGE_KEY_PRIMARY || !e.newValue) return;
+      try {
+        const parsed = JSON.parse(e.newValue);
+        if (!parsed || typeof parsed !== 'object') return;
+        const incomingUser = parsed.user?.username?.toLowerCase();
+        const currentUser = user?.username?.toLowerCase();
+        if (incomingUser && currentUser && incomingUser === currentUser) {
+          if (typeof parsed.eggVault === 'number') setEggVault(parsed.eggVault);
+          if (typeof parsed.balance === 'number') setBalance(parsed.balance);
+          if (Array.isArray(parsed.activeAssets)) setActiveAssets(parsed.activeAssets);
+          if (parsed.lastHarvest !== undefined) setLastHarvest(parsed.lastHarvest);
+          if (parsed.cooldownActive !== undefined) setCooldownActive(Boolean(parsed.cooldownActive));
+        }
+      } catch (_) {}
+    };
+
+    window.addEventListener('storage', handleStorageSync);
+    return () => window.removeEventListener('storage', handleStorageSync);
+  }, [persistState, user?.username]);
 
   // Live Supabase Sync on mount & user change
   useEffect(() => {
     let isMounted = true;
+    cloudSyncedUserRef.current = null;
+    setIsCloudReady(false);
     async function syncWithSupabase() {
+      let currentUserDbOk = !user?.username;
       try {
         // 1. Fetch live platform settings from Supabase
         const { data: dbSettings } = await supabase.from('platform_settings').select('*').eq('id', 1).maybeSingle();
@@ -529,20 +556,21 @@ export function FarmProvider({ children, includeToastContainer = true }) {
           }
 
           // Fetch user's active farm assets
-          const { data: dbAssets } = await supabase
+          const { data: dbAssets, error: dbAssetsErr } = await supabase
             .from('farm_assets')
             .select('*')
             .ilike('username', user.username);
 
-          if (Array.isArray(dbAssets) && isMounted) {
-            const formattedAssets = dbAssets.map((a) => ({
+          if (!dbAssetsErr && Array.isArray(dbAssets) && isMounted) {
+            currentUserDbOk = true;
+            const formattedAssets = (currentDbUser?.status === 'Blocked') ? [] : dbAssets.map((a) => ({
               id: String(a.id),
               name: a.asset_name,
               units: Number(a.units),
               unitCost: Number(a.unit_cost),
               totalCost: Number(a.units) * Number(a.unit_cost),
-              dailyYield: Number(a.daily_yield_per_unit || 1) * Number(a.units),
-              dailyYieldPerUnit: Number(a.daily_yield_per_unit || 1),
+              dailyYield: Number(a.units) * 1,
+              dailyYieldPerUnit: 1,
               termDays: Number(a.term_days || 120),
               daysRemaining: Math.max(
                 0,
@@ -553,6 +581,7 @@ export function FarmProvider({ children, includeToastContainer = true }) {
               lastHarvest: a.last_harvest_at || a.purchased_at,
               lastHarvestAt: a.last_harvest_at || a.purchased_at,
               gateway: a.gateway,
+              status: a.status || 'active',
               username: user.username
             }));
             setActiveAssets(formattedAssets);
@@ -570,6 +599,26 @@ export function FarmProvider({ children, includeToastContainer = true }) {
               setLastHarvest(null);
               setCooldownActive(false);
             }
+
+            // Immediately persist fresh DB vault & asset timestamps to localStorage so reload never triggers stale auto-harvest
+            try {
+              const rawExisting = window.localStorage?.getItem(STORAGE_KEY_PRIMARY);
+              if (rawExisting) {
+                const parsedSnap = JSON.parse(rawExisting);
+                if (parsedSnap && typeof parsedSnap === 'object') {
+                  parsedSnap.activeAssets = formattedAssets;
+                  if (currentDbUser) {
+                    parsedSnap.eggVault = Number(currentDbUser.egg_vault || 0);
+                    parsedSnap.balance = Number(currentDbUser.balance_pkr || 0);
+                    if (parsedSnap.user) parsedSnap.user.status = currentDbUser.status || parsedSnap.user.status;
+                  }
+                  if (latestHarvestTimestamp) parsedSnap.lastHarvest = latestHarvestTimestamp;
+                  const serialized = JSON.stringify(parsedSnap);
+                  window.localStorage.setItem(STORAGE_KEY_PRIMARY, serialized);
+                  window.localStorage.setItem(STORAGE_KEY_SECONDARY, serialized);
+                }
+              }
+            } catch (_) {}
           }
 
           // Fetch user's withdrawals (All withdrawals if Admin, strictly own for regular Farmer)
@@ -580,7 +629,7 @@ export function FarmProvider({ children, includeToastContainer = true }) {
 
           let wdQuery = supabase.from('withdrawals').select('*');
           if (!isAdminUser && user?.username) {
-            wdQuery = wdQuery.eq('username', user.username);
+            wdQuery = wdQuery.ilike('username', user.username);
           }
           const { data: dbWds } = await wdQuery.order('date', { ascending: false });
 
@@ -807,6 +856,11 @@ export function FarmProvider({ children, includeToastContainer = true }) {
         }
       } catch (err) {
         console.info('Supabase initial hydration note:', err?.message || err);
+      } finally {
+        if (isMounted && currentUserDbOk && user?.username) {
+          cloudSyncedUserRef.current = user.username.toLowerCase();
+          setIsCloudReady(true);
+        }
       }
     }
 
@@ -1094,14 +1148,16 @@ export function FarmProvider({ children, includeToastContainer = true }) {
       setClockTick(Date.now());
     };
 
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        handleResume();
+      }
+    };
+
     if (typeof window !== 'undefined') {
       window.addEventListener('focus', handleResume);
       window.addEventListener('pageshow', handleResume);
-      document.addEventListener('visibilitychange', () => {
-        if (document.visibilityState === 'visible') {
-          handleResume();
-        }
-      });
+      document.addEventListener('visibilitychange', handleVisibility);
     }
 
     return () => {
@@ -1109,24 +1165,28 @@ export function FarmProvider({ children, includeToastContainer = true }) {
       if (typeof window !== 'undefined') {
         window.removeEventListener('focus', handleResume);
         window.removeEventListener('pageshow', handleResume);
-        document.removeEventListener('visibilitychange', handleResume);
+        document.removeEventListener('visibilitychange', handleVisibility);
       }
     };
   }, []);
 
-  // Per-batch dynamic harvest telemetry: checks each batch's individual 24h cycle
+  // Per-batch dynamic harvest telemetry: strictly 1 Egg/day per Active Hen, strictly owned batches only
   const readyFlockStats = useMemo(() => {
     const now = clockTick;
     let readyEggs = 0;
     let readyBatchesCount = 0;
     let minDiffMs = Infinity;
     let nearestNextTime = null;
+    const activeOwner = user?.username ? String(user.username).toLowerCase() : null;
 
     const flock = (activeAssets || []).filter((a) => {
+      if (activeOwner && a.username && String(a.username).toLowerCase() !== activeOwner) {
+        return false;
+      }
       const term = Number(a.termDays) || 120;
       const elapsed = a.daysElapsed !== undefined ? Number(a.daysElapsed) : 0;
       const remaining = a.daysRemaining !== undefined ? Number(a.daysRemaining) : (term - elapsed);
-      return remaining > 0 && a.status !== 'completed';
+      return remaining > 0 && a.status !== 'completed' && a.status !== 'cancelled';
     });
 
     if (flock.length === 0) {
@@ -1141,8 +1201,9 @@ export function FarmProvider({ children, includeToastContainer = true }) {
     }
 
     flock.forEach((asset) => {
-      const units = Number(asset.units) || 1;
-      const rate = Number(asset.dailyYieldPerUnit) || 1;
+      const units = Math.max(1, Number(asset.units) || 1);
+      // Strictly constant: 1 Hen = 1 Egg per 24h cycle
+      const rate = 1;
       const anchor = asset.lastHarvest || asset.lastHarvestAt || asset.last_harvest_at || asset.purchaseDate || asset.purchasedAt || lastHarvest;
       const last = anchor ? new Date(anchor).getTime() : 0;
 
@@ -1159,8 +1220,13 @@ export function FarmProvider({ children, includeToastContainer = true }) {
           }
         }
       } else {
-        readyEggs += units * rate;
-        readyBatchesCount += 1;
+        // Invalid or missing anchor: fail closed (do not show spurious ready eggs)
+        const fallbackNext = now + 24 * 60 * 60 * 1000;
+        const diff = fallbackNext - now;
+        if (diff < minDiffMs) {
+          minDiffMs = diff;
+          nearestNextTime = new Date(fallbackNext).toISOString();
+        }
       }
     });
 
@@ -1172,7 +1238,7 @@ export function FarmProvider({ children, includeToastContainer = true }) {
       hasReadyEggs: readyEggs > 0,
       totalActiveHens: flock.reduce((sum, a) => sum + (Number(a.units) || 1), 0)
     };
-  }, [activeAssets, lastHarvest, clockTick]);
+  }, [activeAssets, lastHarvest, clockTick, user?.username]);
 
   // Cooldown calculation helper (Per-batch aware)
   const cooldownHoursRemaining = useMemo(() => {
@@ -1273,8 +1339,8 @@ export function FarmProvider({ children, includeToastContainer = true }) {
                 units: Number(a.units),
                 unitCost: Number(a.unit_cost),
                 totalCost: Number(a.units) * Number(a.unit_cost),
-                dailyYield: Number(a.daily_yield_per_unit || 1) * Number(a.units),
-                dailyYieldPerUnit: Number(a.daily_yield_per_unit || 1),
+                dailyYield: Number(a.units) * 1,
+                dailyYieldPerUnit: 1,
                 termDays: Number(a.term_days || 120),
                 daysRemaining: Math.max(
                   0,
@@ -1285,9 +1351,12 @@ export function FarmProvider({ children, includeToastContainer = true }) {
                 lastHarvest: a.last_harvest_at || a.purchased_at,
                 lastHarvestAt: a.last_harvest_at || a.purchased_at,
                 gateway: a.gateway,
+                status: a.status || 'active',
                 username: dbUser.username
               }));
               setActiveAssets(formattedDbAssets);
+              cloudSyncedUserRef.current = dbUser.username.toLowerCase();
+              setIsCloudReady(true);
 
               latestHarvestTimestamp = dbAssets.reduce((latest, a) => {
                 const t = a.last_harvest_at || a.purchased_at;
@@ -1849,6 +1918,9 @@ export function FarmProvider({ children, includeToastContainer = true }) {
       token: null
     };
 
+    cloudSyncedUserRef.current = null;
+    harvestLockRef.current = false;
+    setIsCloudReady(false);
     setUser(loggedOutUser);
     setBalance(0);
     setEggVault(0);
@@ -2158,7 +2230,7 @@ export function FarmProvider({ children, includeToastContainer = true }) {
           supabase
             .from('users')
             .update({ egg_vault: nextEggs, updated_at: new Date().toISOString() })
-            .eq('username', uplinerObj.username)
+            .ilike('username', uplinerObj.username)
             .then(() => {})
             .catch(() => {});
 
@@ -2186,16 +2258,16 @@ export function FarmProvider({ children, includeToastContainer = true }) {
     setTransactions(updatedTransactions);
     persistState(patchState);
 
-    // Asynchronously replicate asset purchase & Day-1 instant yield to Supabase
+    // Asynchronously replicate asset purchase to Supabase (strict 1 Egg/Hen/24h contract)
     try {
       const assetPayload = {
         username: user?.username || 'mrsaqib242',
         asset_name: ASSET_SPEC.name,
         units: qty,
         unit_cost: henPrice,
-        daily_yield_per_unit: dailyYieldPerUnit,
+        daily_yield_per_unit: 1,
         term_days: termDays,
-        total_return_eggs: totalYieldPerUnit,
+        total_return_eggs: qty * termDays,
         gateway: validGateway.name,
         status: 'active',
         purchased_at: nowIso,
@@ -2219,7 +2291,7 @@ export function FarmProvider({ children, includeToastContainer = true }) {
         .update({
           updated_at: nowIso
         })
-        .eq('username', user?.username || 'mrsaqib242')
+        .ilike('username', user?.username || 'mrsaqib242')
         .then(() => {})
         .catch(() => {});
     } catch (_) {}
@@ -2246,8 +2318,11 @@ export function FarmProvider({ children, includeToastContainer = true }) {
     };
   }, [user, activeAssets, eggVault, transactions, users, platformSettings, persistState, showToast, logActivity]);
 
-  // 24-Hour Egg Harvest Engine (Per-Batch & Whole-Flock Aware)
-  const harvestEggs = useCallback((currentTime = new Date(), targetAssetId = null) => {
+  // Optional ref to invoke syncWithSupabase from harvest handler without hook ordering cycle
+  const syncWithSupabaseRef = useRef(null);
+
+  // 24-Hour Egg Harvest Engine (Strict 1 Egg/Hen/24h, Mutex Locked & Server-Atomic)
+  const harvestEggs = useCallback(async (currentTime = new Date(), targetAssetId = null) => {
     if (user?.status === 'Blocked') {
       const msg = 'Account is blocked. Please contact customer support.';
       showToast('error', msg);
@@ -2258,194 +2333,326 @@ export function FarmProvider({ children, includeToastContainer = true }) {
       };
     }
 
-    const current = new Date(currentTime);
-    const currentMs = current.getTime();
-
-    const activeFlock = activeAssets.filter((a) => {
-      const term = Number(a.termDays) || 120;
-      const elapsed = a.daysElapsed !== undefined ? Number(a.daysElapsed) : 0;
-      const remaining = a.daysRemaining !== undefined ? Number(a.daysRemaining) : (term - elapsed);
-      return remaining > 0 && a.status !== 'completed';
-    });
-
-    const totalActiveUnits = activeFlock.reduce((sum, a) => sum + (Number(a.units) || 0), 0);
-    if (totalActiveUnits === 0) {
-      const msg = 'No active hen units available in your coop to produce eggs.';
-      showToast('error', msg);
+    if (harvestLockRef.current) {
       return {
         success: false,
         eggsCollected: 0,
-        message: msg
+        message: 'Harvest sync already in progress.'
       };
     }
 
-    // Evaluate readiness per individual batch
-    const evaluated = activeFlock.map((asset) => {
-      const anchor = asset.lastHarvest || asset.lastHarvestAt || asset.last_harvest_at || asset.purchaseDate || asset.purchasedAt || lastHarvest;
-      const lastMs = anchor ? new Date(anchor).getTime() : 0;
-      const nextMs = (lastMs && !isNaN(lastMs) && lastMs > 0) ? (lastMs + 24 * 60 * 60 * 1000) : (currentMs + 24 * 60 * 60 * 1000);
-      const isReady = (lastMs && !isNaN(lastMs) && lastMs > 0) ? (currentMs >= nextMs) : false;
-      const diffMs = Math.max(0, nextMs - currentMs);
-      return {
-        asset,
-        lastMs,
-        nextMs,
-        isReady,
-        diffMs
-      };
-    });
-
-    let targetsToHarvest = evaluated;
-    if (targetAssetId) {
-      targetsToHarvest = evaluated.filter((e) => String(e.asset.id) === String(targetAssetId));
-      if (targetsToHarvest.length === 0) {
-        const msg = 'Selected batch not found or already matured.';
-        showToast('error', msg);
-        return { success: false, eggsCollected: 0, message: msg };
-      }
-    }
-
-    const readyBatches = targetsToHarvest.filter((e) => e.isReady);
-
-    if (readyBatches.length === 0) {
-      const sortedUpcoming = [...targetsToHarvest].sort((a, b) => a.diffMs - b.diffMs);
-      const earliest = sortedUpcoming[0];
-      const totalSecs = Math.floor(earliest.diffMs / 1000);
-      const remHours = Math.ceil(Math.max(1, totalSecs / 3600));
-      const nextDate = new Date(earliest.nextMs);
-      const timeStr = nextDate.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-      const msg = `Harvest cooldown active. Please wait ${remHours} hour(s) before next collection. (Next egg ready at ${timeStr})`;
-      showToast('warning', msg);
-      return {
-        success: false,
-        eggsCollected: 0,
-        message: msg,
-        nextUnlockTime: nextDate.toISOString(),
-        remainingHours: remHours
-      };
-    }
-
-    const dailyRate = Number(platformSettings?.dailyEggYield) || ASSET_SPEC.dailyYieldPerUnit || 1;
-    const isoTime = current.toISOString();
-    let totalHarvestYield = 0;
-    const readyAssetIdSet = new Set(readyBatches.map((e) => String(e.asset.id)));
-
-    // Progress cycle for ready batches
-    const updatedAssets = activeAssets.map((asset) => {
-      if (!readyAssetIdSet.has(String(asset.id))) {
-        return asset;
-      }
-
-      const term = Number(asset.termDays) || 120;
-      const currentElapsed = asset.daysElapsed !== undefined ? Number(asset.daysElapsed) : Math.max(0, term - (Number(asset.daysRemaining) || term));
-      const nextElapsed = Math.min(term, currentElapsed + 1);
-      const nextRemaining = Math.max(0, term - nextElapsed);
-      const units = Number(asset.units) || 1;
-      const harvestYield = units * (Number(asset.dailyYieldPerUnit) || dailyRate);
-      totalHarvestYield += harvestYield;
-
-      const prevHarvested = asset.eggsHarvested !== undefined ? Number(asset.eggsHarvested) : (currentElapsed * units);
-      const nextHarvested = prevHarvested + harvestYield;
-      const isMatured = nextRemaining === 0 || nextElapsed >= term;
-
-      return {
-        ...asset,
-        units,
-        dailyYield: units * 1,
-        dailyYieldPerUnit: 1,
-        daysElapsed: nextElapsed,
-        daysRemaining: nextRemaining,
-        eggsHarvested: nextHarvested,
-        lastHarvest: isoTime,
-        lastHarvestAt: isoTime,
-        status: isMatured ? 'completed' : (asset.status || 'active')
-      };
-    });
-
-    const newVault = Math.floor(Number(eggVault || 0) + totalHarvestYield);
-
-    const newTrx = {
-      id: `HRV-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
-      type: 'HARVEST',
-      description: `Collected 24h daily harvest from ${readyBatches.reduce((s, b) => s + (Number(b.asset.units) || 1), 0)} active hens`,
-      amount: totalHarvestYield,
-      unit: 'Egg',
-      date: isoTime,
-      status: 'Completed'
-    };
-
-    const updatedTransactions = [newTrx, ...transactions];
-
-    setActiveAssets(updatedAssets);
-    setEggVault(newVault);
-    setLastHarvest(isoTime);
-    setCooldownActive(true);
-    setTransactions(updatedTransactions);
-
-    persistState({
-      activeAssets: updatedAssets,
-      eggVault: newVault,
-      lastHarvest: isoTime,
-      cooldownActive: true,
-      transactions: updatedTransactions
-    });
-
-    // Replicate per-batch harvest to Supabase
-    try {
-      readyBatches.forEach(async (e) => {
-        const dbId = Number(e.asset.id);
-        if (!isNaN(dbId) && dbId > 0) {
-          supabase
-            .from('farm_assets')
-            .update({ last_harvest_at: isoTime })
-            .eq('id', dbId)
-            .then(() => {})
-            .catch(() => {});
+    const ownerKey = (user?.username || 'guest').toLowerCase();
+    const lockKey = `alrehman_harvest_lock_${ownerKey}`;
+    if (typeof window !== 'undefined' && window.localStorage) {
+      try {
+        const existingLockTs = Number(window.localStorage.getItem(lockKey) || 0);
+        if (existingLockTs && (Date.now() - existingLockTs) < 10000) {
+          return {
+            success: false,
+            eggsCollected: 0,
+            message: 'Harvest sync already in progress across another tab.'
+          };
         }
+        window.localStorage.setItem(lockKey, String(Date.now()));
+      } catch (_) {}
+    }
+    harvestLockRef.current = true;
+
+    try {
+      const current = new Date(currentTime);
+      const currentMs = current.getTime();
+      const activeOwner = user?.username ? String(user.username).toLowerCase() : null;
+
+      // Filter strictly to active, non-expired batches owned by current logged-in user
+      const activeFlock = activeAssets.filter((a) => {
+        if (activeOwner && a.username && String(a.username).toLowerCase() !== activeOwner) {
+          return false;
+        }
+        const term = Number(a.termDays) || 120;
+        const elapsed = a.daysElapsed !== undefined ? Number(a.daysElapsed) : 0;
+        const remaining = a.daysRemaining !== undefined ? Number(a.daysRemaining) : (term - elapsed);
+        return remaining > 0 && a.status !== 'completed' && a.status !== 'cancelled';
       });
 
-      if (user?.username) {
-        supabase
-          .from('users')
-          .update({
-            egg_vault: newVault,
-            last_harvest_at: isoTime,
-            updated_at: isoTime
-          })
-          .eq('username', user.username)
-          .then(() => {})
-          .catch(() => {});
+      const totalActiveUnits = activeFlock.reduce((sum, a) => sum + (Number(a.units) || 0), 0);
+      if (totalActiveUnits === 0) {
+        const msg = 'No active hen units available in your coop to produce eggs.';
+        showToast('error', msg);
+        return {
+          success: false,
+          eggsCollected: 0,
+          message: msg
+        };
       }
 
-      supabase.from('harvest_logs').insert({
-        username: user?.username || 'mrsaqib242',
-        active_units: readyBatches.reduce((s, b) => s + (Number(b.asset.units) || 1), 0),
-        eggs_collected: totalHarvestYield,
-        harvested_at: isoTime,
-        next_harvest_at: new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString()
-      }).then(({ error }) => {
-        if (error) console.info('Supabase harvest_logs sync notice:', error.message);
-      }).catch(() => {});
-    } catch (_) {}
+      // Evaluate readiness per individual batch (strict 24h cycle)
+      const evaluated = activeFlock.map((asset) => {
+        const anchor = asset.lastHarvest || asset.lastHarvestAt || asset.last_harvest_at || asset.purchaseDate || asset.purchasedAt || lastHarvest;
+        const lastMs = anchor ? new Date(anchor).getTime() : 0;
+        const nextMs = (lastMs && !isNaN(lastMs) && lastMs > 0) ? (lastMs + 24 * 60 * 60 * 1000) : (currentMs + 24 * 60 * 60 * 1000);
+        const isReady = (lastMs && !isNaN(lastMs) && lastMs > 0) ? (currentMs >= nextMs) : false;
+        const diffMs = Math.max(0, nextMs - currentMs);
+        return {
+          asset,
+          lastMs,
+          nextMs,
+          isReady,
+          diffMs
+        };
+      });
 
-    logActivity({
-      action: 'HARVEST',
-      category: 'TRANSACTION',
-      userId: user?.id || user?.accountId,
-      username: user?.username,
-      details: `Collected 24h daily harvest of ${totalHarvestYield} fresh eggs`,
-      status: 'SUCCESS'
-    });
+      let targetsToHarvest = evaluated;
+      if (targetAssetId) {
+        targetsToHarvest = evaluated.filter((e) => String(e.asset.id) === String(targetAssetId));
+        if (targetsToHarvest.length === 0) {
+          const msg = 'Selected batch not found or already matured.';
+          showToast('error', msg);
+          return { success: false, eggsCollected: 0, message: msg };
+        }
+      }
 
-    const msg = `Harvested ${totalHarvestYield} fresh eggs into your vault!`;
-    showToast('success', msg);
-    return {
-      success: true,
-      eggsCollected: totalHarvestYield,
-      eggVault: newVault,
-      message: msg
-    };
-  }, [user, activeAssets, cooldownActive, lastHarvest, eggVault, transactions, platformSettings, persistState, showToast, logActivity]);
+      const readyBatches = targetsToHarvest.filter((e) => e.isReady);
+
+      if (readyBatches.length === 0) {
+        const sortedUpcoming = [...targetsToHarvest].sort((a, b) => a.diffMs - b.diffMs);
+        const earliest = sortedUpcoming[0];
+        const totalSecs = Math.floor(earliest.diffMs / 1000);
+        const remHours = Math.ceil(Math.max(1, totalSecs / 3600));
+        const nextDate = new Date(earliest.nextMs);
+        const timeStr = nextDate.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+        const msg = `Harvest cooldown active. Please wait ${remHours} hour(s) before next collection. (Next egg ready at ${timeStr})`;
+        showToast('warning', msg);
+        return {
+          success: false,
+          eggsCollected: 0,
+          message: msg,
+          nextUnlockTime: nextDate.toISOString(),
+          remainingHours: remHours
+        };
+      }
+
+      // Enforce constant 1 Egg per active Hen per 24h cycle (never fluctuates!)
+      const STRICT_DAILY_EGGS_PER_HEN = 1;
+      let isoTime = current.toISOString();
+      let readyAssetIdSet = new Set(readyBatches.map((e) => String(e.asset.id)));
+      const dbBatchIds = readyBatches
+        .map((e) => Number(e.asset.id))
+        .filter((id) => !isNaN(id) && id > 0);
+
+      let authoritativeVault = null;
+      let authoritativeYield = null;
+
+      // Authoritative Server Verification & Atomic Lock when user has live DB assets
+      if (user?.username && user?.isLoggedIn && dbBatchIds.length > 0) {
+        const targetDbId = targetAssetId && !isNaN(Number(targetAssetId)) ? Number(targetAssetId) : null;
+        let rpcHandled = false;
+
+        try {
+          const { data: rpcRes, error: rpcErr } = await supabase.rpc('claim_daily_harvest', {
+            p_username: user.username,
+            p_asset_id: targetDbId
+          });
+
+          if (!rpcErr && rpcRes && typeof rpcRes === 'object') {
+            rpcHandled = true;
+            if (!rpcRes.success) {
+              if (typeof rpcRes.egg_vault === 'number') {
+                setEggVault(Number(rpcRes.egg_vault));
+              }
+              await syncWithSupabaseRef.current?.();
+              const denyMsg = rpcRes.message || 'Harvest cooldown active on server.';
+              showToast('warning', denyMsg);
+              return {
+                success: false,
+                eggsCollected: 0,
+                eggVault: typeof rpcRes.egg_vault === 'number' ? Number(rpcRes.egg_vault) : eggVault,
+                nextUnlockTime: rpcRes.next_unlock_time || null,
+                message: denyMsg
+              };
+            }
+
+            authoritativeYield = Number(rpcRes.eggs_collected || 0);
+            authoritativeVault = Number(rpcRes.egg_vault || 0);
+            isoTime = rpcRes.harvested_at || isoTime;
+            if (Array.isArray(rpcRes.harvested_asset_ids) && rpcRes.harvested_asset_ids.length > 0) {
+              readyAssetIdSet = new Set(rpcRes.harvested_asset_ids.map(String));
+            }
+          }
+        } catch (_) {}
+
+        // Resilient Authoritative Live-DB Fallback (if SQL RPC not yet deployed in Supabase)
+        if (!rpcHandled) {
+          try {
+            const { data: liveUser } = await supabase
+              .from('users')
+              .select('id, username, status, egg_vault, last_harvest_at')
+              .ilike('username', user.username)
+              .maybeSingle();
+
+            if (liveUser?.status === 'Blocked') {
+              await syncWithSupabaseRef.current?.();
+              const msg = 'Account is blocked. Please contact customer support.';
+              showToast('error', msg);
+              return { success: false, eggsCollected: 0, message: msg };
+            }
+
+            const { data: liveAssets } = await supabase
+              .from('farm_assets')
+              .select('*')
+              .ilike('username', user.username);
+
+            if (Array.isArray(liveAssets)) {
+              const nowMs = Date.now();
+              const verifiedReadyDbAssets = liveAssets.filter((la) => {
+                if (la.status !== 'active' && la.status) return false;
+                if (la.expires_at && new Date(la.expires_at).getTime() <= nowMs) return false;
+                if (targetDbId && Number(la.id) !== targetDbId) return false;
+                if (!readyAssetIdSet.has(String(la.id))) return false;
+                const liveAnchor = la.last_harvest_at || la.purchased_at;
+                if (!liveAnchor) return false;
+                const liveLastMs = new Date(liveAnchor).getTime();
+                return !isNaN(liveLastMs) && nowMs >= (liveLastMs + 24 * 60 * 60 * 1000);
+              });
+
+              if (verifiedReadyDbAssets.length === 0) {
+                // Another tab/device already harvested or batch expired on live DB — sync immediately!
+                await syncWithSupabaseRef.current?.();
+                const denyMsg = 'Cooldown active: Today\'s egg batch was already collected.';
+                showToast('info', denyMsg);
+                return { success: false, eggsCollected: 0, message: denyMsg };
+              }
+
+              const verifiedIdList = verifiedReadyDbAssets.map((a) => a.id);
+              readyAssetIdSet = new Set(verifiedIdList.map(String));
+              const verifiedUnits = verifiedReadyDbAssets.reduce((s, a) => s + Math.max(1, Number(a.units) || 1), 0);
+              const verifiedYield = verifiedUnits * STRICT_DAILY_EGGS_PER_HEN;
+              const liveBaseVault = Number(liveUser?.egg_vault ?? eggVault ?? 0);
+              const nextServerVault = Math.floor(liveBaseVault + verifiedYield);
+
+              const { error: assetUpdErr } = await supabase
+                .from('farm_assets')
+                .update({ last_harvest_at: isoTime, daily_yield_per_unit: 1 })
+                .in('id', verifiedIdList)
+                .ilike('username', user.username);
+
+              if (!assetUpdErr) {
+                await supabase
+                  .from('users')
+                  .update({
+                    egg_vault: nextServerVault,
+                    last_harvest_at: isoTime,
+                    updated_at: isoTime
+                  })
+                  .ilike('username', user.username);
+
+                await supabase.from('harvest_logs').insert({
+                  username: user.username,
+                  active_units: verifiedUnits,
+                  eggs_collected: verifiedYield,
+                  harvested_at: isoTime,
+                  next_harvest_at: new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString()
+                });
+
+                authoritativeYield = verifiedYield;
+                authoritativeVault = nextServerVault;
+              }
+            }
+          } catch (fbErr) {
+            console.info('Supabase harvest fallback verification notice:', fbErr?.message || fbErr);
+          }
+        }
+      }
+
+      let totalHarvestYield = 0;
+      const updatedAssets = activeAssets.map((asset) => {
+        if (!readyAssetIdSet.has(String(asset.id))) {
+          return asset;
+        }
+
+        const term = Number(asset.termDays) || 120;
+        const currentElapsed = asset.daysElapsed !== undefined ? Number(asset.daysElapsed) : Math.max(0, term - (Number(asset.daysRemaining) || term));
+        const nextElapsed = Math.min(term, currentElapsed + 1);
+        const nextRemaining = Math.max(0, term - nextElapsed);
+        const units = Math.max(1, Number(asset.units) || 1);
+        const harvestYield = units * STRICT_DAILY_EGGS_PER_HEN;
+        totalHarvestYield += harvestYield;
+
+        const prevHarvested = asset.eggsHarvested !== undefined ? Number(asset.eggsHarvested) : (currentElapsed * units);
+        const nextHarvested = prevHarvested + harvestYield;
+        const isMatured = nextRemaining === 0 || nextElapsed >= term;
+
+        return {
+          ...asset,
+          units,
+          dailyYield: units * STRICT_DAILY_EGGS_PER_HEN,
+          dailyYieldPerUnit: STRICT_DAILY_EGGS_PER_HEN,
+          daysElapsed: nextElapsed,
+          daysRemaining: nextRemaining,
+          eggsHarvested: nextHarvested,
+          lastHarvest: isoTime,
+          lastHarvestAt: isoTime,
+          status: isMatured ? 'completed' : (asset.status || 'active')
+        };
+      });
+
+      const finalYield = authoritativeYield !== null ? authoritativeYield : totalHarvestYield;
+      const newVault = authoritativeVault !== null ? authoritativeVault : Math.floor(Number(eggVault || 0) + finalYield);
+      const harvestedUnitsCount = updatedAssets
+        .filter((a) => readyAssetIdSet.has(String(a.id)))
+        .reduce((s, a) => s + (Number(a.units) || 1), 0);
+
+      const newTrx = {
+        id: `HRV-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+        type: 'HARVEST',
+        description: `Collected 24h daily harvest from ${harvestedUnitsCount} active hen(s) (1 Egg/Hen)`,
+        amount: finalYield,
+        unit: 'Egg',
+        date: isoTime,
+        status: 'Completed'
+      };
+
+      const updatedTransactions = [newTrx, ...transactions];
+
+      setActiveAssets(updatedAssets);
+      setEggVault(newVault);
+      setLastHarvest(isoTime);
+      setCooldownActive(true);
+      setTransactions(updatedTransactions);
+
+      persistState({
+        activeAssets: updatedAssets,
+        eggVault: newVault,
+        lastHarvest: isoTime,
+        cooldownActive: true,
+        transactions: updatedTransactions
+      });
+
+      logActivity({
+        action: 'HARVEST',
+        category: 'TRANSACTION',
+        userId: user?.id || user?.accountId,
+        username: user?.username,
+        details: `Collected 24h daily harvest of ${finalYield} fresh egg(s) from ${harvestedUnitsCount} active hen(s)`,
+        status: 'SUCCESS'
+      });
+
+      const msg = `Harvested ${finalYield} fresh egg${finalYield > 1 ? 's' : ''} into your vault!`;
+      showToast('success', msg);
+      return {
+        success: true,
+        eggsCollected: finalYield,
+        eggVault: newVault,
+        message: msg
+      };
+    } finally {
+      harvestLockRef.current = false;
+      if (typeof window !== 'undefined' && window.localStorage) {
+        try {
+          window.localStorage.removeItem(lockKey);
+        } catch (_) {}
+      }
+    }
+  }, [user, activeAssets, lastHarvest, eggVault, transactions, persistState, showToast, logActivity]);
 
   const resetCooldown = useCallback(() => {
     const expiredTimestamp = new Date(Date.now() - 25 * 3600 * 1000).toISOString();
@@ -2459,22 +2666,28 @@ export function FarmProvider({ children, includeToastContainer = true }) {
     return harvestEggs(new Date(), targetAssetId);
   }, [harvestEggs]);
 
-  // Auto-Harvest 24h Background Watcher & Offline Catch-Up Engine
+  // Auto-Harvest 24h Background Watcher & Cloud-Guarded Catch-Up Engine
   useEffect(() => {
     if (!isAutoHarvestEnabled) return;
+    if (!user?.isLoggedIn || !user?.username || user?.status === 'Blocked') return;
+    if (!isCloudReady || cloudSyncedUserRef.current !== user.username.toLowerCase()) return;
     if (!activeAssets || activeAssets.length === 0) return;
 
     const checkAndAutoHarvest = () => {
-      if (!isAutoHarvestEnabled) return;
+      if (!isAutoHarvestEnabled || harvestLockRef.current) return;
+      if (!user?.isLoggedIn || !user?.username || user?.status === 'Blocked') return;
+      if (cloudSyncedUserRef.current !== user.username.toLowerCase()) return;
       if (!activeAssets || activeAssets.length === 0) return;
       const now = Date.now();
+      const activeOwner = user.username.toLowerCase();
 
-      // Check if ANY active batch has actually reached its individual 24h unlock time
+      // Check if ANY owned active batch has genuinely reached its individual 24h unlock time
       const hasReadyBatch = activeAssets.some((asset) => {
+        if (asset.username && String(asset.username).toLowerCase() !== activeOwner) return false;
         const term = Number(asset.termDays) || 120;
         const elapsed = asset.daysElapsed !== undefined ? Number(asset.daysElapsed) : 0;
         const remaining = asset.daysRemaining !== undefined ? Number(asset.daysRemaining) : (term - elapsed);
-        if (remaining <= 0 || asset.status === 'completed') return false;
+        if (remaining <= 0 || asset.status === 'completed' || asset.status === 'cancelled') return false;
 
         const anchor = asset.lastHarvest || asset.lastHarvestAt || asset.last_harvest_at || asset.purchaseDate || asset.purchasedAt;
         if (!anchor) return false;
@@ -2492,18 +2705,24 @@ export function FarmProvider({ children, includeToastContainer = true }) {
     checkAndAutoHarvest();
     const timer = setInterval(checkAndAutoHarvest, 5000);
 
-    const handleResume = () => {
+    const handleResume = async () => {
+      // Sync live DB state before checking auto-harvest so multi-tab/multi-device state never double-fires
+      try {
+        await syncWithSupabaseRef.current?.();
+      } catch (_) {}
       checkAndAutoHarvest();
+    };
+
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        handleResume();
+      }
     };
 
     if (typeof window !== 'undefined') {
       window.addEventListener('focus', handleResume);
       window.addEventListener('pageshow', handleResume);
-      document.addEventListener('visibilitychange', () => {
-        if (document.visibilityState === 'visible') {
-          handleResume();
-        }
-      });
+      document.addEventListener('visibilitychange', handleVisibility);
     }
 
     return () => {
@@ -2511,10 +2730,10 @@ export function FarmProvider({ children, includeToastContainer = true }) {
       if (typeof window !== 'undefined') {
         window.removeEventListener('focus', handleResume);
         window.removeEventListener('pageshow', handleResume);
-        document.removeEventListener('visibilitychange', handleResume);
+        document.removeEventListener('visibilitychange', handleVisibility);
       }
     };
-  }, [isAutoHarvestEnabled, activeAssets, harvestEggs]);
+  }, [isAutoHarvestEnabled, isCloudReady, user?.isLoggedIn, user?.username, user?.status, activeAssets, harvestEggs]);
 
   // Toggle Auto-Harvest Mode (Green = ON, Red = OFF)
   const toggleAutoHarvest = useCallback((forcedVal) => {
@@ -2695,14 +2914,14 @@ export function FarmProvider({ children, includeToastContainer = true }) {
         })
         .catch(() => {});
 
-      // Deduct eggs in Supabase users table
+      // Deduct eggs in Supabase users table (case-insensitive username match)
       supabase
         .from('users')
         .update({
           egg_vault: newVault,
           updated_at: new Date().toISOString()
         })
-        .eq('username', user?.username || 'mrsaqib242')
+        .ilike('username', user?.username || 'mrsaqib242')
         .then(() => {})
         .catch(() => {});
 
@@ -3491,15 +3710,15 @@ export function FarmProvider({ children, includeToastContainer = true }) {
         supabase
           .from('users')
           .select('egg_vault')
-          .eq('username', targetWd.username)
-          .single()
+          .ilike('username', targetWd.username)
+          .maybeSingle()
           .then(({ data: uData }) => {
             if (uData) {
               const restoredVault = (Number(uData.egg_vault) || 0) + eggsToRefund;
               supabase
                 .from('users')
                 .update({ egg_vault: restoredVault, updated_at: new Date().toISOString() })
-                .eq('username', targetWd.username)
+                .ilike('username', targetWd.username)
                 .then(() => {});
             }
           })
@@ -4191,7 +4410,7 @@ export function FarmProvider({ children, includeToastContainer = true }) {
             supabase
               .from('users')
               .update({ egg_vault: nextUplinerEggs, updated_at: new Date().toISOString() })
-              .eq('username', uplinerUser.username)
+              .ilike('username', uplinerUser.username)
               .then(() => {})
               .catch(() => {});
 
@@ -4238,9 +4457,9 @@ export function FarmProvider({ children, includeToastContainer = true }) {
         asset_name: newAsset.name,
         units: newAsset.units,
         unit_cost: newAsset.unitCost,
-        daily_yield_per_unit: dailyYieldPerUnit,
+        daily_yield_per_unit: 1,
         term_days: newAsset.termDays,
-        total_return_eggs: newAsset.units * dailyYieldPerUnit * newAsset.termDays,
+        total_return_eggs: newAsset.units * 1 * newAsset.termDays,
         gateway: targetDep.gateway,
         status: 'active',
         purchased_at: nowIso,
@@ -4264,7 +4483,7 @@ export function FarmProvider({ children, includeToastContainer = true }) {
           status: 'Completed',
           description: `Purchased ${qty}x ${ASSET_SPEC.name} Units (Approved by Admin)`
         })
-        .eq('username', targetDep.username)
+        .ilike('username', targetDep.username)
         .eq('type', 'BUY')
         .eq('status', 'Pending');
 
@@ -4275,7 +4494,7 @@ export function FarmProvider({ children, includeToastContainer = true }) {
           .update({
             updated_at: nowIso
           })
-          .eq('username', targetDep.username);
+          .ilike('username', targetDep.username);
       }
     } catch (e) {
       console.info('Supabase deposit approve sync note:', e?.message || e);
@@ -4444,22 +4663,39 @@ export function FarmProvider({ children, includeToastContainer = true }) {
         } catch (_) {}
       }
 
-      // 2. Fetch live farm assets if user is logged in
+      // 2. Fetch live user balance, status, and farm assets if user is logged in
       if (user?.username) {
-        const { data: dbAssets } = await supabase
+        const { data: liveDbUser } = await supabase
+          .from('users')
+          .select('*')
+          .ilike('username', user.username)
+          .maybeSingle();
+
+        if (liveDbUser) {
+          setBalance(Number(liveDbUser.balance_pkr || 0));
+          setEggVault(Number(liveDbUser.egg_vault || 0));
+          setUser((prev) => ({
+            ...prev,
+            role: liveDbUser.role || prev.role,
+            status: liveDbUser.status || prev.status,
+            name: liveDbUser.full_name || prev.name
+          }));
+        }
+
+        const { data: dbAssets, error: dbAssetsErr } = await supabase
           .from('farm_assets')
           .select('*')
-          .eq('username', user.username);
+          .ilike('username', user.username);
 
-        if (Array.isArray(dbAssets) && dbAssets.length > 0) {
-          const formattedAssets = dbAssets.map((a) => ({
+        if (!dbAssetsErr && Array.isArray(dbAssets)) {
+          const formattedAssets = (liveDbUser?.status === 'Blocked') ? [] : dbAssets.map((a) => ({
             id: String(a.id),
             name: a.asset_name,
             units: Number(a.units),
             unitCost: Number(a.unit_cost),
             totalCost: Number(a.units) * Number(a.unit_cost),
-            dailyYield: Number(a.daily_yield_per_unit || 1) * Number(a.units),
-            dailyYieldPerUnit: Number(a.daily_yield_per_unit || 1),
+            dailyYield: Number(a.units) * 1,
+            dailyYieldPerUnit: 1,
             termDays: Number(a.term_days || 120),
             daysRemaining: Math.max(
               0,
@@ -4469,9 +4705,28 @@ export function FarmProvider({ children, includeToastContainer = true }) {
             purchasedAt: a.purchased_at,
             lastHarvest: a.last_harvest_at || a.purchased_at,
             lastHarvestAt: a.last_harvest_at || a.purchased_at,
-            gateway: a.gateway
+            gateway: a.gateway,
+            status: a.status || 'active',
+            username: user.username
           }));
           setActiveAssets(formattedAssets);
+
+          const latestHarvestTimestamp = dbAssets.reduce((latest, a) => {
+            const t = a.last_harvest_at || a.purchased_at;
+            if (!t) return latest;
+            return (!latest || new Date(t).getTime() > new Date(latest).getTime()) ? t : latest;
+          }, liveDbUser?.last_harvest_at || null);
+
+          if (latestHarvestTimestamp) {
+            setLastHarvest(latestHarvestTimestamp);
+            setCooldownActive(true);
+          } else {
+            setLastHarvest(null);
+            setCooldownActive(false);
+          }
+
+          cloudSyncedUserRef.current = user.username.toLowerCase();
+          setIsCloudReady(true);
         }
 
         // 3. Fetch withdrawals (All for Admin, strictly own for regular Farmer)
@@ -4482,7 +4737,7 @@ export function FarmProvider({ children, includeToastContainer = true }) {
 
         let wdQuery = supabase.from('withdrawals').select('*');
         if (!isAdminUser && user?.username) {
-          wdQuery = wdQuery.eq('username', user.username);
+          wdQuery = wdQuery.ilike('username', user.username);
         }
         const { data: dbWds } = await wdQuery.order('date', { ascending: false });
 
@@ -4517,7 +4772,7 @@ export function FarmProvider({ children, includeToastContainer = true }) {
         const { data: dbTxs } = await supabase
           .from('transactions')
           .select('*')
-          .eq('username', user.username)
+          .ilike('username', user.username)
           .order('date', { ascending: false });
 
         if (Array.isArray(dbTxs)) {
@@ -4605,6 +4860,10 @@ export function FarmProvider({ children, includeToastContainer = true }) {
       setIsLiveSyncing(false);
     }
   }, [user]);
+
+  useEffect(() => {
+    syncWithSupabaseRef.current = syncWithSupabase;
+  }, [syncWithSupabase]);
 
   // Routing Helper & State (Hash + Path support for SPA zero-config routing)
   const extractReferralParam = () => {

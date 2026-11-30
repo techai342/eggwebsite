@@ -83,4 +83,29 @@ describe('Tier 2: Harvest Engine Cooldown & Flock Scenarios', () => {
     expect(res.eggsCollected).toBe(5);
     expect(engine.eggVault).toBe(10);
   });
+
+  it('TC-T2-HRV-06: Guarantees strictly constant daily eggs (1->1, 2->2, 3->3, 10->10) across consecutive days', () => {
+    for (const unitCount of [1, 2, 3, 10]) {
+      const storage = new MockLocalStorage();
+      const engine = new FarmEngine(storage);
+      engine.buyFarmAsset({ units: unitCount, methodCode: '1000' });
+
+      let t = new Date('2026-11-04T10:00:00Z');
+      for (let day = 1; day <= 5; day++) {
+        const res = engine.harvestEggs(t);
+        expect(res.success).toBe(true);
+        expect(res.eggsCollected).toBe(unitCount);
+        expect(engine.eggVault).toBe(unitCount * day);
+
+        // Rapid retry 60 seconds later must fail and never inflate eggs
+        const tRetry = new Date(t.getTime() + 60 * 1000);
+        const dupRes = engine.harvestEggs(tRetry);
+        expect(dupRes.success).toBe(false);
+        expect(dupRes.eggsCollected).toBe(0);
+        expect(engine.eggVault).toBe(unitCount * day);
+
+        t = new Date(t.getTime() + 24 * 60 * 60 * 1000);
+      }
+    }
+  });
 });
